@@ -2,17 +2,17 @@ name: pstack review
 
 on:
   pull_request_target:
-    types: [labeled, opened, ready_for_review]
+    types: [labeled, opened]
 
 permissions:
   contents: read
 
 jobs:
   trigger-review:
-    # 同一リポジトリの PR だけを対象にする。
-    # ラベル起動: pstack-review が付いたとき。付けた人が Bot の場合は起動しない。権限チェックあり。
-    # 自動起動: head が cursor/ で始まるとき。権限チェックなし。
-    # draft の opened では起動しない。ready_for_review、または draft ではない opened で起動する。
+    # 外側の同一リポジトリ判定は、ラベル起動と opened 起動の両方に効く。fork はここで落ちる。
+    # ラベル起動は Bot を除外する。opened では除外しない。
+    # Service account の Automation は PR を Bot として開く。opened でも Bot を落とすと自動レビューが始まらない。
+    # opened の権限は、ラベル起動と同じく後段の collaborators permission API で見る。author_association は使わない。
     if: |
       github.event.pull_request.head.repo.full_name == github.repository &&
       (
@@ -22,11 +22,9 @@ jobs:
           github.event.sender.type != 'Bot'
         ) ||
         (
+          github.event.action == 'opened' &&
           startsWith(github.event.pull_request.head.ref, 'cursor/') &&
-          (
-            github.event.action == 'ready_for_review' ||
-            (github.event.action == 'opened' && github.event.pull_request.draft == false)
-          )
+          github.event.pull_request.head.repo.full_name == github.repository
         )
       )
     runs-on: ubuntu-latest
@@ -39,61 +37,51 @@ jobs:
         env:
           SENDER: ${{ github.event.sender.login }}
           REPO: ${{ github.repository }}
-          EVENT_ACTION: ${{ github.event.action }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          if [ "$EVENT_ACTION" != "labeled" ] && [[ "$HEAD_REF" == cursor/* ]]; then
-            echo "has_permission=true" >> "$GITHUB_OUTPUT"
-            echo "cursor/ ブランチの PR のため、権限チェックを省略します。"
+          if [[ ! "$SENDER" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$ ]]; then
+            echo "::notice::送信者のユーザー名を権限確認に使えないため、起動しません。"
+            echo "has_permission=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          case "$SENDER" in
-            ""|*[!A-Za-z0-9-]*)
-              echo "has_permission=false" >> "$GITHUB_OUTPUT"
-              echo "送信者のユーザー名を権限確認に使えません。"
-              exit 0
-              ;;
-          esac
           case "$REPO" in
             */*) ;;
             *)
+              echo "::notice::リポジトリ名を権限確認に使えないため、起動しません。"
               echo "has_permission=false" >> "$GITHUB_OUTPUT"
-              echo "リポジトリ名を権限確認に使えません。"
               exit 0
               ;;
           esac
           case "$REPO" in
             *[!A-Za-z0-9._/-]*|*..*|*/|*/*/*)
+              echo "::notice::リポジトリ名を権限確認に使えないため、起動しません。"
               echo "has_permission=false" >> "$GITHUB_OUTPUT"
-              echo "リポジトリ名を権限確認に使えません。"
               exit 0
               ;;
           esac
 
-          # permission は admin / write / read / none。maintain は write、triage は read として返る。
-          http_code=$(curl -sS -o /tmp/permission.json -w "%{http_code}" \
+          # permission は admin / write / read / none だけ。maintain という文字列は許可しない。
+          # GitHub は maintain を write、triage を read として返す。
+          if ! curl -fsS -o /tmp/permission.json \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/collaborators/${SENDER}/permission")
-          permission=$(jq -r '.permission // "none"' /tmp/permission.json 2>/dev/null || echo "none")
-          echo "HTTP ${http_code} permission=${permission}"
-
-          if [ "$http_code" = "200" ]; then
-            case "$permission" in
-              admin|write|maintain)
-                echo "has_permission=true" >> "$GITHUB_OUTPUT"
-                echo "User has sufficient permissions"
-                exit 0
-                ;;
-            esac
+            "https://api.github.com/repos/${REPO}/collaborators/${SENDER}/permission"; then
+            echo "::error::collaborators permission API が失敗しました。権限を確認できないため、起動しません。"
+            exit 1
           fi
-
-          echo "has_permission=false" >> "$GITHUB_OUTPUT"
-          echo "User does not have sufficient permissions (${permission})"
+          permission=$(jq -r '.permission // "none"' /tmp/permission.json)
+          case "$permission" in
+            admin|write)
+              echo "has_permission=true" >> "$GITHUB_OUTPUT"
+              echo "permission=${permission}"
+              ;;
+            *)
+              echo "has_permission=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::${SENDER} の権限は ${permission} のため起動しません。起動できるのは admin と write です。"
+              ;;
+          esac
 
       - name: Validate secrets
         if: steps.check_permission.outputs.has_permission == 'true'
@@ -136,7 +124,7 @@ jobs:
           if [ "$EVENT_ACTION" = "labeled" ]; then
             context="PR #${PR_NUMBER} に pstack-review ラベルが付けられました。pstack を使用してレビューを実施してください。"
           else
-            context="cursor/ で始まるブランチの PR #${PR_NUMBER} がレビュー可能になりました。pstack を使用してレビューを実施してください。"
+            context="cursor/ で始まるブランチの PR #${PR_NUMBER} が開かれました。pstack を使用してレビューを実施してください。"
           fi
 
           payload=$(jq -n \

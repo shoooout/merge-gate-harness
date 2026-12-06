@@ -21,6 +21,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Check sender permissions
+        id: check_permission
         env:
           SENDER: ${{ github.event.sender.login }}
           REPO: ${{ github.repository }}
@@ -28,50 +29,51 @@ jobs:
         run: |
           set -euo pipefail
 
-          case "$SENDER" in
-            ""|*[!A-Za-z0-9-]*)
-              echo "::error::送信者のユーザー名を権限確認に使えません。"
-              exit 1
-              ;;
-          esac
+          if [[ ! "$SENDER" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$ ]]; then
+            echo "::notice::送信者のユーザー名を権限確認に使えないため、起動しません。"
+            echo "has_permission=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           case "$REPO" in
             */*) ;;
             *)
-              echo "::error::リポジトリ名を権限確認に使えません。"
-              exit 1
+              echo "::notice::リポジトリ名を権限確認に使えないため、起動しません。"
+              echo "has_permission=false" >> "$GITHUB_OUTPUT"
+              exit 0
               ;;
           esac
           case "$REPO" in
             *[!A-Za-z0-9._/-]*|*..*|*/|*/*/*)
-              echo "::error::リポジトリ名を権限確認に使えません。"
-              exit 1
+              echo "::notice::リポジトリ名を権限確認に使えないため、起動しません。"
+              echo "has_permission=false" >> "$GITHUB_OUTPUT"
+              exit 0
               ;;
           esac
 
-          # collaborators/{user}/permission の permission は admin / write / read / none。
-          # maintain は write、triage は read として返る。maintain という文字列も、
-          # そのまま返った場合に備えて許可する。triage は read なので起動しない。
-          http_code=$(curl -sS -o /tmp/permission.json -w "%{http_code}" \
+          # permission は admin / write / read / none だけ。maintain という文字列は許可しない。
+          # GitHub は maintain を write、triage を read として返す。
+          if ! curl -fsS -o /tmp/permission.json \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/collaborators/${SENDER}/permission")
-          permission=$(jq -r '.permission // "none"' /tmp/permission.json 2>/dev/null || echo "none")
-          echo "HTTP ${http_code} permission=${permission}"
-
-          case "$permission" in
-            admin|write|maintain) ;;
-            *)
-              echo "::error::${SENDER} の権限は ${permission} です。grok-implement を起動できるのは write / maintain / admin だけです。"
-              exit 1
-              ;;
-          esac
-          if [ "$http_code" != "200" ]; then
-            echo "::error::権限の確認に失敗しました (HTTP ${http_code})。"
+            "https://api.github.com/repos/${REPO}/collaborators/${SENDER}/permission"; then
+            echo "::error::collaborators permission API が失敗しました。権限を確認できないため、起動しません。"
             exit 1
           fi
+          permission=$(jq -r '.permission // "none"' /tmp/permission.json)
+          case "$permission" in
+            admin|write)
+              echo "has_permission=true" >> "$GITHUB_OUTPUT"
+              echo "permission=${permission}"
+              ;;
+            *)
+              echo "has_permission=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::${SENDER} の権限は ${permission} のため起動しません。起動できるのは admin と write です。"
+              ;;
+          esac
 
       - name: Check implementing lock
         id: lock
+        if: steps.check_permission.outputs.has_permission == 'true'
         env:
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
@@ -121,7 +123,7 @@ jobs:
           echo "locked=false" >> "$GITHUB_OUTPUT"
 
       - name: Validate secrets
-        if: steps.lock.outputs.locked != 'true'
+        if: steps.check_permission.outputs.has_permission == 'true' && steps.lock.outputs.locked != 'true'
         env:
           WEBHOOK_URL: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_URL }}
           WEBHOOK_KEY: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_KEY }}
@@ -137,7 +139,7 @@ jobs:
           fi
 
       - name: Add lock label and comment
-        if: steps.lock.outputs.locked != 'true'
+        if: steps.check_permission.outputs.has_permission == 'true' && steps.lock.outputs.locked != 'true'
         env:
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
@@ -175,7 +177,7 @@ jobs:
           fi
 
       - name: Trigger Grok Build Automation
-        if: steps.lock.outputs.locked != 'true'
+        if: steps.check_permission.outputs.has_permission == 'true' && steps.lock.outputs.locked != 'true'
         env:
           WEBHOOK_URL: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_URL }}
           WEBHOOK_KEY: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_KEY }}
