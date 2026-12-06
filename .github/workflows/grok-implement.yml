@@ -1,0 +1,228 @@
+name: grok implement
+
+# issues の labeled は pull request には発火しない。起動するのは issue だけ。
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  trigger-implement:
+    # ラベルを付けた人が Bot のときは起動しない。issue の作成者は見ない。
+    if: |
+      github.event.label.name == 'grok-implement' &&
+      github.event.sender.type != 'Bot'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: grok-implement-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Check sender permissions
+        id: check_permission
+        env:
+          SENDER: ${{ github.event.sender.login }}
+          REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$SENDER" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$ ]]; then
+            echo "::notice::送信者のユーザー名を権限確認に使えないため、起動しません。"
+            echo "has_permission=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$REPO" in
+            */*) ;;
+            *)
+              echo "::notice::リポジトリ名を権限確認に使えないため、起動しません。"
+              echo "has_permission=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          case "$REPO" in
+            *[!A-Za-z0-9._/-]*|*..*|*/|*/*/*)
+              echo "::notice::リポジトリ名を権限確認に使えないため、起動しません。"
+              echo "has_permission=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+
+          # permission は admin / write / read / none だけ。maintain という文字列は許可しない。
+          # GitHub は maintain を write、triage を read として返す。
+          # curl は引用符の中でも [] を範囲指定として扱う。cursor[bot] のまま渡すと
+          # 通信前に終了コード 3 で落ち、権限 API に届かない。
+          sender_uri=$(jq -rn --arg sender "$SENDER" '$sender | @uri')
+          if ! curl -fsS -o /tmp/permission.json \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/collaborators/${sender_uri}/permission"; then
+            echo "::error::collaborators permission API が失敗しました。権限を確認できないため、起動しません。"
+            exit 1
+          fi
+          permission=$(jq -r '.permission // "none"' /tmp/permission.json)
+          case "$permission" in
+            admin|write)
+              echo "has_permission=true" >> "$GITHUB_OUTPUT"
+              echo "permission=${permission}"
+              ;;
+            *)
+              echo "has_permission=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::${SENDER} の権限は ${permission} のため起動しません。起動できるのは admin と write です。"
+              ;;
+          esac
+
+      - name: Check implementing lock
+        id: lock
+        if: steps.check_permission.outputs.has_permission == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          case "$ISSUE_NUMBER" in
+            ''|*[!0-9]*)
+              echo "::error::issue 番号が不正です。"
+              exit 1
+              ;;
+          esac
+          case "$REPO" in
+            */*) ;;
+            *)
+              echo "::error::リポジトリ名が不正です。"
+              exit 1
+              ;;
+          esac
+          case "$REPO" in
+            *[!A-Za-z0-9._/-]*|*..*|*/|*/*/*)
+              echo "::error::リポジトリ名が不正です。"
+              exit 1
+              ;;
+          esac
+
+          http_code=$(curl -sS -o /tmp/labels.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/issues/${ISSUE_NUMBER}/labels")
+          if [ "$http_code" != "200" ]; then
+            echo "::error::ラベル一覧の取得に失敗しました (HTTP ${http_code})。"
+            exit 1
+          fi
+          if ! jq -e 'type == "array"' /tmp/labels.json >/dev/null; then
+            echo "::error::ラベル一覧の形式が不正です。"
+            exit 1
+          fi
+
+          locked=$(jq -r 'any(.[]; .name == "grok-implementing")' /tmp/labels.json)
+          if [ "$locked" = "true" ]; then
+            echo "locked=true" >> "$GITHUB_OUTPUT"
+            echo "grok-implementing が既にあるため、何もしません。"
+            exit 0
+          fi
+          echo "locked=false" >> "$GITHUB_OUTPUT"
+
+      - name: Validate secrets
+        if: steps.check_permission.outputs.has_permission == 'true' && steps.lock.outputs.locked != 'true'
+        env:
+          WEBHOOK_URL: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_URL }}
+          WEBHOOK_KEY: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "::error::GROK_IMPLEMENT_WEBHOOK_URL が未設定です。リポジトリの Settings → Security → Secrets and variables → Actions で、New repository secret から登録してください。"
+            exit 1
+          fi
+          if [ -z "$WEBHOOK_KEY" ]; then
+            echo "::error::GROK_IMPLEMENT_WEBHOOK_KEY が未設定です。リポジトリの Settings → Security → Secrets and variables → Actions で、New repository secret から登録してください。"
+            exit 1
+          fi
+
+      - name: Add lock label and comment
+        if: steps.check_permission.outputs.has_permission == 'true' && steps.lock.outputs.locked != 'true'
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          label_body=$(jq -n --arg name "grok-implementing" '{labels: [$name]}')
+          label_status=$(curl -sS -o /tmp/add_label.json -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d "$label_body" \
+            "https://api.github.com/repos/${REPO}/issues/${ISSUE_NUMBER}/labels")
+          if [ "$label_status" -lt 200 ] || [ "$label_status" -ge 300 ]; then
+            message=$(jq -r '.message // "不明なエラー"' /tmp/add_label.json 2>/dev/null || echo "不明なエラー")
+            echo "::error::grok-implementing ラベルを付けられませんでした (HTTP ${label_status}: ${message})。Issues → Labels → New label で grok-implement と grok-implementing を作成してください。"
+            exit 1
+          fi
+
+          comment_text='grok-implement を受けて実装を開始します。二重起動を防ぐため grok-implementing を付けました。起動に失敗したときは、このラベルを外してから grok-implement を付け直してください。'
+          comment_body=$(jq -n --arg body "$comment_text" '{body: $body}')
+          comment_status=$(curl -sS -o /tmp/comment.json -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d "$comment_body" \
+            "https://api.github.com/repos/${REPO}/issues/${ISSUE_NUMBER}/comments")
+          if [ "$comment_status" -lt 200 ] || [ "$comment_status" -ge 300 ]; then
+            message=$(jq -r '.message // "不明なエラー"' /tmp/comment.json 2>/dev/null || echo "不明なエラー")
+            echo "::error::着手コメントの投稿に失敗しました (HTTP ${comment_status}: ${message})。grok-implementing を外してからやり直してください。"
+            exit 1
+          fi
+
+      - name: Trigger Grok Build Automation
+        if: steps.check_permission.outputs.has_permission == 'true' && steps.lock.outputs.locked != 'true'
+        env:
+          WEBHOOK_URL: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_URL }}
+          WEBHOOK_KEY: ${{ secrets.GROK_IMPLEMENT_WEBHOOK_KEY }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          case "$ISSUE_NUMBER" in
+            ''|*[!0-9]*)
+              echo "::error::issue 番号が不正です。"
+              exit 1
+              ;;
+          esac
+
+          payload=$(jq -n \
+            --argjson issue "$ISSUE_NUMBER" \
+            --arg repo "$REPO" \
+            '{issue: $issue, repo: $repo}')
+          keys=$(echo "$payload" | jq -c 'keys | sort')
+          if [ "$keys" != '["issue","repo"]' ]; then
+            echo "::error::webhook に送る JSON のキーが issue と repo だけではありません。"
+            exit 1
+          fi
+          echo "$payload" | jq -e \
+            '(.issue | type == "number") and (.repo | type == "string") and (.repo | length > 0)' \
+            >/dev/null
+
+          http_status=$(curl -sS -o /tmp/webhook_response.txt -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${WEBHOOK_KEY}" \
+            -H "Content-Type: application/json" \
+            --data "$payload" \
+            "$WEBHOOK_URL")
+
+          echo "HTTP Status: ${http_status}"
+          echo "Response:"
+          cat /tmp/webhook_response.txt
+
+          if [ "$http_status" -ge 200 ] && [ "$http_status" -lt 300 ]; then
+            echo "Grok Build Automation webhook の呼び出しに成功しました"
+            exit 0
+          fi
+          echo "::error::webhook の呼び出しに失敗しました (HTTP ${http_status})。grok-implementing を外してからやり直してください。"
+          exit 1
