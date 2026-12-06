@@ -1,0 +1,17 @@
+---
+description: pstack per-role model choices for merge-gate-harness (overrides skill defaults, excludes Fable models)
+alwaysApply: true
+---
+# pstack model configuration for merge-gate-harness repository
+# Fable モデルを除外し、Opus 5.5 と Gemini 4 Neon を使用
+# defaults: 3
+# budget: large (xhigh)
+feature, refactoring: claude-opus-5-5-xhigh-fast
+bug-fix: claude-opus-5-5-xhigh-fast
+perf-issue: claude-opus-5-5-xhigh-fast
+hillclimb: claude-opus-5-5-xhigh-fast
+judgment and prose: claude-opus-5-5-xhigh-fast
+arena runners: claude-opus-5-5-high-fast, gemini-4-neon-xhigh
+arena cross-judge pool: claude-opus-5-5-high-fast, gemini-4-neon-xhigh
+swarm workers: claude-opus-5-5-high-fast
+interrogate reviewers: claude-opus-5-5-high-fast, gemini-4-neon-xhigh
