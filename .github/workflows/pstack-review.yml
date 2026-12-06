@@ -64,10 +64,13 @@ jobs:
 
           # permission は admin / write / read / none だけ。maintain という文字列は許可しない。
           # GitHub は maintain を write、triage を read として返す。
+          # curl は引用符の中でも [] を範囲指定として扱う。cursor[bot] のまま渡すと
+          # 通信前に終了コード 3 で落ち、権限 API に届かない。
+          sender_uri=$(jq -rn --arg sender "$SENDER" '$sender | @uri')
           if ! curl -fsS -o /tmp/permission.json \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/collaborators/${SENDER}/permission"; then
+            "https://api.github.com/repos/${REPO}/collaborators/${sender_uri}/permission"; then
             echo "::error::collaborators permission API が失敗しました。権限を確認できないため、起動しません。"
             exit 1
           fi

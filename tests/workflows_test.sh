@@ -98,6 +98,10 @@ while [ $# -gt 0 ]; do
       done
       shift
       ;;
+    http://*|https://*)
+      printf '%s\n' "$1" >>"${FAKE_CURL_LOG:-/dev/null}"
+      shift
+      ;;
     *)
       shift
       ;;
@@ -125,7 +129,7 @@ run_permission() {
   }
   GITHUB_OUTPUT="$WORK_ROOT/github_output"
   : >"$GITHUB_OUTPUT"
-  export GITHUB_OUTPUT SENDER REPO GITHUB_TOKEN FAKE_CURL_BODY FAKE_CURL_STATUS
+  export GITHUB_OUTPUT SENDER REPO GITHUB_TOKEN FAKE_CURL_BODY FAKE_CURL_STATUS FAKE_CURL_LOG
   GITHUB_TOKEN=test-token
   PATH="$WORK_ROOT/bin:$PATH" run bash "$script"
 }
@@ -205,6 +209,22 @@ do
   case "$(cat "$GITHUB_OUTPUT")" in
     *has_permission=false*) ;;
     *) fail "read を拒否していない" ;;
+  esac
+
+  it "${name} は Bot の送信者名を URL エンコードして権限 API に渡す"
+  SENDER='cursor[bot]'
+  FAKE_CURL_BODY='{"permission":"write"}'
+  FAKE_CURL_STATUS=0
+  FAKE_CURL_LOG="$WORK_ROOT/curl-urls.txt"
+  : >"$FAKE_CURL_LOG"
+  run_permission "$workflow"
+  expect_status 0
+  case "$(cat "$FAKE_CURL_LOG")" in
+    *'/collaborators/cursor%5Bbot%5D/permission'*) ;;
+    *) fail "エンコード済み URL になっていない: $(cat "$FAKE_CURL_LOG")" ;;
+  esac
+  case "$(cat "$FAKE_CURL_LOG")" in
+    *'['*|*']'*) fail "URL に角括弧が残っている: $(cat "$FAKE_CURL_LOG")" ;;
   esac
 done
 
