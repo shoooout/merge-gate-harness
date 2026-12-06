@@ -1,0 +1,101 @@
+name: pstack review
+
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-review:
+    # pstack-review ラベルが付けられ、かつ同一リポジトリからの PR の場合のみ実行
+    # 将来の拡張: cursor/ ブランチの opened イベントにも対応予定
+    if: |
+      github.event.label.name == 'pstack-review' &&
+      github.event.sender.type != 'Bot' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pstack-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Check sender permissions
+        id: check_permission
+        run: |
+          SENDER="${{ github.event.sender.login }}"
+          REPO="${{ github.repository }}"
+          
+          echo "Checking permissions for ${SENDER} on ${REPO}..."
+          
+          RESPONSE=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${REPO}/collaborators/${SENDER}/permission")
+          
+          PERMISSION=$(echo "$RESPONSE" | jq -r '.permission // "none"')
+          
+          echo "Permission level: ${PERMISSION}"
+          
+          if [[ "$PERMISSION" == "admin" ]] || [[ "$PERMISSION" == "write" ]] || [[ "$PERMISSION" == "maintain" ]]; then
+            echo "has_permission=true" >> $GITHUB_OUTPUT
+            echo "✓ User has sufficient permissions"
+          else
+            echo "has_permission=false" >> $GITHUB_OUTPUT
+            echo "✗ User does not have sufficient permissions (${PERMISSION})"
+          fi
+
+      - name: Validate secrets
+        if: steps.check_permission.outputs.has_permission == 'true'
+        run: |
+          if [ -z "${{ secrets.GROK_REVIEW_WEBHOOK_URL }}" ]; then
+            echo "::error::GROK_REVIEW_WEBHOOK_URL シークレットが設定されていません。Settings → Secrets and variables → Actions で設定してください。"
+            exit 1
+          fi
+          if [ -z "${{ secrets.GROK_REVIEW_WEBHOOK_KEY }}" ]; then
+            echo "::error::GROK_REVIEW_WEBHOOK_KEY シークレットが設定されていません。Settings → Secrets and variables → Actions で設定してください。"
+            exit 1
+          fi
+
+      - name: Trigger Grok Build Automation
+        if: steps.check_permission.outputs.has_permission == 'true'
+        env:
+          WEBHOOK_URL: ${{ secrets.GROK_REVIEW_WEBHOOK_URL }}
+          WEBHOOK_KEY: ${{ secrets.GROK_REVIEW_WEBHOOK_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          REPO_URL: ${{ github.event.repository.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          # JSON ペイロードを jq で構築
+          PAYLOAD=$(jq -n \
+            --arg context "PR #${PR_NUMBER} に pstack-review ラベルが付けられました。pstack を使用してレビューを実施してください。" \
+            --argjson pr "$(jq -n \
+              --argjson number "${PR_NUMBER}" \
+              --arg url "${PR_URL}" \
+              '{number: $number, url: $url}')" \
+            --arg repo "${REPO_FULL_NAME}" \
+            --arg repo_url "${REPO_URL}" \
+            --arg head_sha "${HEAD_SHA}" \
+            --arg base_ref "${BASE_REF}" \
+            '{context: $context, pr: $pr, repo: $repo, repo_url: $repo_url, head_sha: $head_sha, base_ref: $base_ref}')
+          
+          # webhook を呼び出し
+          HTTP_STATUS=$(curl -s -o /tmp/webhook_response.txt -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${WEBHOOK_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}" \
+            "${WEBHOOK_URL}")
+          
+          echo "HTTP Status: ${HTTP_STATUS}"
+          echo "Response:"
+          cat /tmp/webhook_response.txt
+          
+          if [ "${HTTP_STATUS}" -ge 200 ] && [ "${HTTP_STATUS}" -lt 300 ]; then
+            echo "✓ Grok Build Automation webhook の呼び出しに成功しました"
+            exit 0
+          else
+            echo "::error::webhook の呼び出しに失敗しました (HTTP ${HTTP_STATUS})"
+            exit 1
+          fi
